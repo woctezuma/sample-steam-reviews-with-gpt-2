@@ -38,6 +38,44 @@ For instance, to download reviews for [*Artifact*](https://store.steampowered.co
 python export_review_data.py 583950
 ```
 
+#### Batch processing multiple games
+
+Pass several app IDs to process them in one run:
+
+```
+python export_review_data.py 583950 203770 620
+```
+
+#### CLI options
+
+```
+python export_review_data.py --help
+```
+
+-   `--num-days N` — fetch reviews from the last N days (default: 28; use `<=0` for no time limit).
+-   `--config PATH` — load defaults from a JSON config file (default: `config.json`; see [`config.example.json`](config.example.json)).
+-   `--no-delimiters` — do not wrap reviews with `<|startoftext|>`/`<|endoftext|>` tokens.
+
+#### Configuration file
+
+Create a `config.json` (or any path passed via `--config`) to override defaults:
+
+```json
+{
+    "num_days": 28,
+    "use_model_token_delimiters": true
+}
+```
+
+#### Deduplicating generated text
+
+The `deduplicate_texts()` helper removes near-duplicate generations (useful because small datasets can cause GPT-2 to copy real reviews):
+
+```python
+from export_review_data import deduplicate_texts
+unique = deduplicate_texts(generated_texts, threshold=0.9)
+```
+
 A data snapshot is available in [`data/`](data/).
 
 ### Fine-tune a pre-trained GPT-2 model
