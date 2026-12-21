@@ -59,7 +59,7 @@ python export_review_data.py --help
 -   `--delimiters` — wrap reviews with `<|startoftext|>`/`<|endoftext|>` tokens, overriding the config file.
 -   `--no-delimiters` — do not wrap reviews with `<|startoftext|>`/`<|endoftext|>` tokens.
 
-Values are resolved in this order: CLI options, config file, then built-in defaults. Transient network exceptions and exceptions carrying HTTP 408, 429, or 5xx responses are retried with exponential backoff and jitter; permanent errors are not retried.
+Values are resolved in this order: CLI options, config file, then built-in defaults. Transient network exceptions and exceptions carrying HTTP 408, 429, or 5xx responses are retried with exponential backoff and jitter; permanent errors are not retried. Valid `Retry-After` headers (delta seconds or HTTP date) set a minimum delay.
 
 #### Configuration file
 
@@ -71,6 +71,8 @@ Create a `config.json` (or any path passed via `--config`) to override defaults:
     "use_model_token_delimiters": true
 }
 ```
+
+`num_days` must be an integer, `use_model_token_delimiters` must be a boolean, and unknown options are rejected. If no reviews remain after filtering, no output file is written and any existing file is left unchanged.
 
 #### Deduplicating generated text
 
