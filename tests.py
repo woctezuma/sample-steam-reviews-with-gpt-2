@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import call, patch
 
 import requests
@@ -27,6 +28,7 @@ from export_review_data import (
     similarity_ratio,
     trim_review_content,
     validate_app_id,
+    validate_config,
 )
 
 
@@ -159,6 +161,17 @@ class TestConcatenate(unittest.TestCase):
                 content = f.read()
         self.assertNotIn("<|startoftext|>", content)
 
+    def test_concatenate_skips_empty_review_list(self):
+        reviews = make_reviews()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "out.txt")
+            with open(path, "w", encoding="utf8") as f:
+                f.write("existing data\n")
+            concatenate_reviews(path, reviews, [])
+            with open(path, "r", encoding="utf8") as f:
+                content = f.read()
+        self.assertEqual(content, "existing data\n")
+
 
 class TestDeduplication(unittest.TestCase):
     def test_deduplicate_removes_near_duplicates(self):
@@ -235,6 +248,22 @@ class TestConfig(unittest.TestCase):
                 load_config(path)
         finally:
             os.unlink(path)
+
+    def test_validate_config_accepts_valid_options(self):
+        validate_config({"num_days": 0, "use_model_token_delimiters": False})
+
+    def test_validate_config_rejects_invalid_options(self):
+        invalid_configs = [
+            {"num_days": "14"},
+            {"num_days": True},
+            {"num_days": 1.5},
+            {"use_model_token_delimiters": "false"},
+            {"use_model_token_delimiters": 0},
+            {"unknown_option": True},
+        ]
+        for config in invalid_configs:
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                validate_config(config)
 
 
 class TestCLI(unittest.TestCase):
@@ -348,6 +377,22 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(result, 2)
         mock_workflow.assert_not_called()
 
+    def test_main_rejects_invalid_config_before_processing(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump({"num_days": "14"}, f)
+            config_path = f.name
+        try:
+            with patch(
+                "export_review_data.apply_workflow_for_app_id"
+            ) as mock_workflow:
+                result = main(["583950", "--config", config_path])
+            self.assertEqual(result, 2)
+            mock_workflow.assert_not_called()
+        finally:
+            os.unlink(config_path)
+
 
 class TestValidateAppId(unittest.TestCase):
     def test_valid_app_id_int(self):
@@ -435,6 +480,48 @@ class TestDownloadWithRetry(unittest.TestCase):
             result = download_recent_reviews(583950)
             self.assertEqual(result, {"1": {}})
             self.assertEqual(mock_download.call_count, 2)
+
+    def test_retry_after_header_overrides_shorter_backoff(self):
+        error = make_http_error(429)
+        error.response.headers["Retry-After"] = "12"
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=[error, ({"reviews": {"1": {}}}, None)],
+        ), patch("export_review_data.time.sleep") as mock_sleep, patch(
+            "export_review_data.random.uniform", return_value=0
+        ):
+            result = download_recent_reviews(583950)
+        self.assertEqual(result, {"1": {}})
+        mock_sleep.assert_called_once_with(12.0)
+
+    def test_retry_after_http_date(self):
+        error = make_http_error(429)
+        error.response.headers["Retry-After"] = "Wed, 01 Jan 2025 00:00:12 GMT"
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=[error, ({"reviews": {"1": {}}}, None)],
+        ), patch("export_review_data.time.sleep") as mock_sleep, patch(
+            "export_review_data.random.uniform", return_value=0
+        ), patch("export_review_data.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(
+                2025, 1, 1, tzinfo=timezone.utc
+            )
+            result = download_recent_reviews(583950)
+        self.assertEqual(result, {"1": {}})
+        mock_sleep.assert_called_once_with(12.0)
+
+    def test_invalid_retry_after_header_uses_backoff(self):
+        error = make_http_error(429)
+        error.response.headers["Retry-After"] = "invalid"
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=[error, ({"reviews": {"1": {}}}, None)],
+        ), patch("export_review_data.time.sleep") as mock_sleep, patch(
+            "export_review_data.random.uniform", return_value=3.0
+        ):
+            result = download_recent_reviews(583950)
+        self.assertEqual(result, {"1": {}})
+        mock_sleep.assert_called_once_with(3.0)
 
     def test_transient_error_classification(self):
         for status_code in (408, 429, 500, 502, 503, 504):

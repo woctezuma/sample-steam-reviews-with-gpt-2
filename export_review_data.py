@@ -1,9 +1,12 @@
 import argparse
 import json
+import math
 import random
 import sys
 import time
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -49,6 +52,32 @@ def is_transient_error(error: Exception) -> bool:
     )
 
 
+def _get_retry_after_delay(error: Exception) -> Optional[float]:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    retry_after = headers.get("Retry-After")
+    if retry_after is None:
+        return None
+
+    try:
+        delay = float(retry_after)
+        if math.isfinite(delay):
+            return max(0.0, delay)
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        retry_at = parsedate_to_datetime(str(retry_after))
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(
+            0.0,
+            (retry_at - datetime.now(timezone.utc)).total_seconds(),
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def download_recent_reviews(
     app_id: int,
     num_days: int = DEFAULT_NUM_DAYS,
@@ -82,7 +111,11 @@ def download_recent_reviews(
             )
             if attempt < max_retries:
                 backoff = retry_delay * (2 ** (attempt - 1))
-                time.sleep(random.uniform(0, backoff))
+                delay = random.uniform(0, backoff)
+                retry_after_delay = _get_retry_after_delay(e)
+                if retry_after_delay is not None:
+                    delay = max(delay, retry_after_delay)
+                time.sleep(delay)
     raise RuntimeError(
         f"Failed to download reviews for app_id={app_id} after {max_retries} attempts."
     ) from last_exception
@@ -242,6 +275,10 @@ def concatenate_reviews(
             trimmed_review_content = review_content
         review_list.append(trimmed_review_content)
 
+    if not review_list:
+        print(f"No reviews to export; skipping {output_text_file_name}.")
+        return
+
     line_separator = get_line_separator()
     if use_model_token_delimiters:
         review_separator = (
@@ -380,6 +417,26 @@ def deduplicate_texts(
     return unique_texts
 
 
+def validate_config(config: Dict[str, Any]) -> None:
+    unknown_options = set(config) - {"num_days", "use_model_token_delimiters"}
+    if unknown_options:
+        raise ValueError(
+            "Unknown config option(s): " + ", ".join(sorted(unknown_options))
+        )
+
+    if "num_days" in config:
+        num_days = config["num_days"]
+        if isinstance(num_days, bool) or not isinstance(num_days, int):
+            raise ValueError("Config option 'num_days' must be an integer.")
+
+    if "use_model_token_delimiters" in config:
+        use_model_token_delimiters = config["use_model_token_delimiters"]
+        if not isinstance(use_model_token_delimiters, bool):
+            raise ValueError(
+                "Config option 'use_model_token_delimiters' must be a boolean."
+            )
+
+
 def load_config(config_path: str, required: bool = False) -> Dict[str, Any]:
     path = Path(config_path)
     if not path.exists():
@@ -390,6 +447,7 @@ def load_config(config_path: str, required: bool = False) -> Dict[str, Any]:
         config = json.load(f)
     if not isinstance(config, dict):
         raise ValueError(f"Config file must contain a JSON object: {config_path}")
+    validate_config(config)
     return config
 
 
