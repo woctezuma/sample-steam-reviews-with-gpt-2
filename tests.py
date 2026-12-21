@@ -2,7 +2,9 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+
+import requests
 
 from export_review_data import (
     apply_workflow_for_app_id,
@@ -18,6 +20,7 @@ from export_review_data import (
     get_model_token_start,
     get_review_url,
     get_txt_output_file_name,
+    is_transient_error,
     load_config,
     main,
     parse_args,
@@ -48,6 +51,12 @@ def make_reviews():
             "author": {"steamid": "333"},
         },
     }
+
+
+def make_http_error(status_code):
+    response = requests.Response()
+    response.status_code = status_code
+    return requests.HTTPError(f"HTTP {status_code}", response=response)
 
 
 class TestUtilityFunctions(unittest.TestCase):
@@ -161,15 +170,46 @@ class TestDeduplication(unittest.TestCase):
         result = deduplicate_texts(texts, threshold=0.8)
         self.assertEqual(len(result), 2)
 
+    def test_deduplicate_removes_character_level_near_duplicates(self):
+        original = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+        edited = "alphX bravX charliX deltX echX foxtroX golX hoteX indiX julieX"
+        result = deduplicate_texts([original, edited], threshold=0.8)
+        self.assertEqual(result, [original])
+
     def test_deduplicate_keeps_all_unique(self):
         texts = ["alpha", "beta", "gamma"]
         result = deduplicate_texts(texts, threshold=0.95)
         self.assertEqual(len(result), 3)
 
+    def test_exact_duplicates_skip_similarity_comparisons(self):
+        with patch("export_review_data.SequenceMatcher") as mock_matcher:
+            result = deduplicate_texts(["Same text", " same   text "])
+        self.assertEqual(result, ["Same text"])
+        mock_matcher.assert_not_called()
+
+    def test_unrelated_long_texts_skip_similarity_comparisons(self):
+        texts = [
+            "alpha beta gamma delta epsilon zeta",
+            "one two three four five six",
+        ]
+        with patch("export_review_data.SequenceMatcher") as mock_matcher:
+            result = deduplicate_texts(texts)
+        self.assertEqual(result, texts)
+        mock_matcher.assert_not_called()
+
+    def test_deduplicate_rejects_invalid_threshold(self):
+        for threshold in (0, -0.1, 1.1):
+            with self.subTest(threshold=threshold), self.assertRaises(ValueError):
+                deduplicate_texts(["text"], threshold=threshold)
+
 
 class TestConfig(unittest.TestCase):
     def test_load_config_missing_file(self):
         self.assertEqual(load_config("/nonexistent/path.json"), {})
+
+    def test_load_config_required_missing_file(self):
+        with self.assertRaises(FileNotFoundError):
+            load_config("/nonexistent/path.json", required=True)
 
     def test_load_config_valid(self):
         with tempfile.NamedTemporaryFile(
@@ -184,12 +224,24 @@ class TestConfig(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_load_config_rejects_non_object(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump(["num_days", 14], f)
+            path = f.name
+        try:
+            with self.assertRaises(ValueError):
+                load_config(path)
+        finally:
+            os.unlink(path)
+
 
 class TestCLI(unittest.TestCase):
     def test_parse_args_single_app_id(self):
         args = parse_args(["583950"])
         self.assertEqual(args.app_ids, [583950])
-        self.assertEqual(args.num_days, 28)
+        self.assertIsNone(args.num_days)
 
     def test_parse_args_multiple_app_ids(self):
         args = parse_args(["583950", "203770", "--num-days", "7"])
@@ -199,6 +251,14 @@ class TestCLI(unittest.TestCase):
     def test_parse_args_no_delimiters(self):
         args = parse_args(["583950", "--no-delimiters"])
         self.assertTrue(args.no_delimiters)
+
+    def test_parse_args_delimiters(self):
+        args = parse_args(["583950", "--delimiters"])
+        self.assertTrue(args.delimiters)
+
+    def test_parse_args_rejects_conflicting_delimiter_options(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["583950", "--delimiters", "--no-delimiters"])
 
     def test_main_with_mock(self):
         with tempfile.NamedTemporaryFile(
@@ -210,12 +270,60 @@ class TestCLI(unittest.TestCase):
             with patch(
                 "export_review_data.apply_workflow_for_app_id"
             ) as mock_workflow:
-                main(["583950", "--config", config_path])
-                mock_workflow.assert_called_once()
+                result = main(["583950", "--config", config_path])
+                self.assertEqual(result, 0)
+                mock_workflow.assert_called_once_with(
+                    583950, num_days=28, use_model_token_delimiters=True
+                )
         finally:
             os.unlink(config_path)
 
-    def test_main_continues_on_error(self):
+    def test_main_uses_config_values(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump({"num_days": 14, "use_model_token_delimiters": False}, f)
+            config_path = f.name
+        try:
+            with patch(
+                "export_review_data.apply_workflow_for_app_id"
+            ) as mock_workflow:
+                result = main(["583950", "--config", config_path])
+                self.assertEqual(result, 0)
+                mock_workflow.assert_called_once_with(
+                    583950, num_days=14, use_model_token_delimiters=False
+                )
+        finally:
+            os.unlink(config_path)
+
+    def test_main_cli_overrides_config(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump({"num_days": 14, "use_model_token_delimiters": False}, f)
+            config_path = f.name
+        try:
+            with patch(
+                "export_review_data.apply_workflow_for_app_id"
+            ) as mock_workflow:
+                result = main(
+                    [
+                        "583950",
+                        "--config",
+                        config_path,
+                        "--num-days",
+                        "7",
+                        "--delimiters",
+                    ]
+                )
+                self.assertEqual(result, 0)
+                mock_workflow.assert_called_once_with(
+                    583950, num_days=7, use_model_token_delimiters=True
+                )
+        finally:
+            os.unlink(config_path)
+
+    def test_main_continues_on_error_and_returns_failure(self):
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False
         ) as f:
@@ -226,10 +334,19 @@ class TestCLI(unittest.TestCase):
                 "export_review_data.apply_workflow_for_app_id",
                 side_effect=Exception("API down"),
             ) as mock_workflow:
-                main(["583950", "203770", "--config", config_path])
+                result = main(["583950", "203770", "--config", config_path])
+                self.assertEqual(result, 1)
                 self.assertEqual(mock_workflow.call_count, 2)
         finally:
             os.unlink(config_path)
+
+    def test_main_rejects_explicit_missing_config(self):
+        with patch("export_review_data.apply_workflow_for_app_id") as mock_workflow:
+            result = main(
+                ["583950", "--config", "/nonexistent/path.json"]
+            )
+        self.assertEqual(result, 2)
+        mock_workflow.assert_not_called()
 
 
 class TestValidateAppId(unittest.TestCase):
@@ -266,28 +383,72 @@ class TestDownloadWithRetry(unittest.TestCase):
             self.assertEqual(result, {"1": {}})
             self.assertEqual(mock_download.call_count, 1)
 
-    def test_retries_then_succeeds(self):
+    def test_retries_then_succeeds_with_exponential_backoff(self):
         with patch(
             "export_review_data.steamreviews.download_reviews_for_app_id",
             side_effect=[
-                Exception("fail 1"),
-                Exception("fail 2"),
+                requests.ConnectionError("fail 1"),
+                requests.ConnectionError("fail 2"),
                 ({"reviews": {"1": {}}}, None),
             ],
-        ) as mock_download, patch("export_review_data.time.sleep") as mock_sleep:
+        ) as mock_download, patch(
+            "export_review_data.time.sleep"
+        ) as mock_sleep, patch(
+            "export_review_data.random.uniform", side_effect=lambda low, high: high
+        ):
             result = download_recent_reviews(583950)
             self.assertEqual(result, {"1": {}})
             self.assertEqual(mock_download.call_count, 3)
-            self.assertEqual(mock_sleep.call_count, 2)
+            self.assertEqual(mock_sleep.call_args_list, [call(5), call(10)])
 
     def test_raises_after_max_retries(self):
         with patch(
             "export_review_data.steamreviews.download_reviews_for_app_id",
-            side_effect=Exception("always fails"),
-        ) as mock_download, patch("export_review_data.time.sleep"):
+            side_effect=requests.ConnectionError("always fails"),
+        ) as mock_download, patch("export_review_data.time.sleep"), patch(
+            "export_review_data.random.uniform", return_value=0
+        ):
             with self.assertRaises(RuntimeError):
                 download_recent_reviews(583950, max_retries=3)
             self.assertEqual(mock_download.call_count, 3)
+
+    def test_does_not_retry_permanent_error(self):
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=make_http_error(400),
+        ) as mock_download, patch("export_review_data.time.sleep") as mock_sleep:
+            with self.assertRaises(requests.HTTPError):
+                download_recent_reviews(583950)
+            self.assertEqual(mock_download.call_count, 1)
+            mock_sleep.assert_not_called()
+
+    def test_retries_rate_limit_error(self):
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=[
+                make_http_error(429),
+                ({"reviews": {"1": {}}}, None),
+            ],
+        ) as mock_download, patch("export_review_data.time.sleep"), patch(
+            "export_review_data.random.uniform", return_value=0
+        ):
+            result = download_recent_reviews(583950)
+            self.assertEqual(result, {"1": {}})
+            self.assertEqual(mock_download.call_count, 2)
+
+    def test_transient_error_classification(self):
+        for status_code in (408, 429, 500, 502, 503, 504):
+            with self.subTest(status_code=status_code):
+                self.assertTrue(is_transient_error(make_http_error(status_code)))
+        for status_code in (400, 401, 403, 404):
+            with self.subTest(status_code=status_code):
+                self.assertFalse(is_transient_error(make_http_error(status_code)))
+
+    def test_rejects_invalid_retry_options(self):
+        with self.assertRaises(ValueError):
+            download_recent_reviews(583950, max_retries=0)
+        with self.assertRaises(ValueError):
+            download_recent_reviews(583950, retry_delay=-1)
 
 
 class TestCLIValidation(unittest.TestCase):
