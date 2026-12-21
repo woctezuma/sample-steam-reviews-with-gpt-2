@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+import time
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -15,22 +16,49 @@ DEFAULT_LANGUAGE = "english"
 DEFAULT_LENGTH_THRESHOLD = 150
 DEFAULT_CONFIG_FILE = "config.json"
 
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_DELAY_SECONDS = 5
 
-def download_recent_reviews(app_id: int, num_days: int = DEFAULT_NUM_DAYS) -> Dict[str, Any]:
+
+def validate_app_id(app_id: int) -> int:
+    try:
+        app_id_int = int(app_id)
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid app_id: {app_id!r}. Must be a positive integer.")
+    if app_id_int <= 0:
+        raise ValueError(f"Invalid app_id: {app_id_int}. Must be a positive integer.")
+    return app_id_int
+
+
+def download_recent_reviews(
+    app_id: int,
+    num_days: int = DEFAULT_NUM_DAYS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    retry_delay: int = DEFAULT_RETRY_DELAY_SECONDS,
+) -> Dict[str, Any]:
     request_params: Dict[str, str] = {"filter": "recent", "language": "english"}
     if int(num_days) > 0:
         request_params["day_range"] = str(num_days)
 
-    try:
-        review_dict, _ = steamreviews.download_reviews_for_app_id(
-            app_id=app_id,
-            chosen_request_params=request_params,
-        )
-    except Exception as e:
-        print(f"Error downloading reviews for app_id {app_id}: {e}", file=sys.stderr)
-        raise
-
-    return review_dict["reviews"]
+    last_exception: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            review_dict, _ = steamreviews.download_reviews_for_app_id(
+                app_id=app_id,
+                chosen_request_params=request_params,
+            )
+            return review_dict["reviews"]
+        except Exception as e:
+            last_exception = e
+            print(
+                f"Attempt {attempt}/{max_retries} failed for app_id={app_id}: {e}",
+                file=sys.stderr,
+            )
+            if attempt < max_retries:
+                time.sleep(retry_delay)
+    raise RuntimeError(
+        f"Failed to download reviews for app_id={app_id} after {max_retries} attempts."
+    ) from last_exception
 
 
 def get_review_url(author_id: str, app_id: Optional[int] = None) -> str:
@@ -94,9 +122,7 @@ def filter_out_short_reviews(
         review_ids = list(reviews.keys())
 
     print(
-        "Filtering out reviews with strictly fewer than {} characters.".format(
-            length_threshold,
-        ),
+        f"Filtering out reviews with strictly fewer than {length_threshold} characters."
     )
     review_ids = list(
         filter(lambda x: len(reviews[x]["review"]) >= length_threshold, review_ids),
@@ -117,9 +143,7 @@ def filter_out_reviews_not_detected_as_written_in_english(
     detected_languages = detect_language(reviews, review_ids, app_id=app_id)
 
     print(
-        "Filtering out reviews which were not detected as written in {}.".format(
-            expected_language_code,
-        ),
+        f"Filtering out reviews which were not detected as written in {expected_language_code}."
     )
     review_ids = list(
         filter(lambda x: detected_languages[x] == expected_language_code, review_ids),
@@ -264,7 +288,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "app_ids",
         nargs="+",
-        type=int,
+        type=validate_app_id,
         help="One or more Steam app IDs (e.g. 583950 for Artifact).",
     )
     parser.add_argument(

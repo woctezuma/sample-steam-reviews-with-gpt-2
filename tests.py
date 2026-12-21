@@ -8,6 +8,7 @@ from export_review_data import (
     apply_workflow_for_app_id,
     concatenate_reviews,
     deduplicate_texts,
+    download_recent_reviews,
     filter_out_reviews_not_detected_as_written_in_english,
     filter_out_reviews_not_written_in_english,
     filter_out_short_reviews,
@@ -22,6 +23,7 @@ from export_review_data import (
     parse_args,
     similarity_ratio,
     trim_review_content,
+    validate_app_id,
 )
 
 
@@ -228,6 +230,78 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(mock_workflow.call_count, 2)
         finally:
             os.unlink(config_path)
+
+
+class TestValidateAppId(unittest.TestCase):
+    def test_valid_app_id_int(self):
+        self.assertEqual(validate_app_id(583950), 583950)
+
+    def test_valid_app_id_string(self):
+        self.assertEqual(validate_app_id("583950"), 583950)
+
+    def test_invalid_app_id_non_numeric(self):
+        with self.assertRaises(ValueError):
+            validate_app_id("abc")
+
+    def test_invalid_app_id_zero(self):
+        with self.assertRaises(ValueError):
+            validate_app_id(0)
+
+    def test_invalid_app_id_negative(self):
+        with self.assertRaises(ValueError):
+            validate_app_id(-5)
+
+    def test_invalid_app_id_none(self):
+        with self.assertRaises(ValueError):
+            validate_app_id(None)
+
+
+class TestDownloadWithRetry(unittest.TestCase):
+    def test_succeeds_on_first_attempt(self):
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            return_value=({"reviews": {"1": {}}}, None),
+        ) as mock_download:
+            result = download_recent_reviews(583950)
+            self.assertEqual(result, {"1": {}})
+            self.assertEqual(mock_download.call_count, 1)
+
+    def test_retries_then_succeeds(self):
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=[
+                Exception("fail 1"),
+                Exception("fail 2"),
+                ({"reviews": {"1": {}}}, None),
+            ],
+        ) as mock_download, patch("export_review_data.time.sleep") as mock_sleep:
+            result = download_recent_reviews(583950)
+            self.assertEqual(result, {"1": {}})
+            self.assertEqual(mock_download.call_count, 3)
+            self.assertEqual(mock_sleep.call_count, 2)
+
+    def test_raises_after_max_retries(self):
+        with patch(
+            "export_review_data.steamreviews.download_reviews_for_app_id",
+            side_effect=Exception("always fails"),
+        ) as mock_download, patch("export_review_data.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                download_recent_reviews(583950, max_retries=3)
+            self.assertEqual(mock_download.call_count, 3)
+
+
+class TestCLIValidation(unittest.TestCase):
+    def test_parse_args_rejects_non_numeric_app_id(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["not_a_number"])
+
+    def test_parse_args_rejects_negative_app_id(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["-1"])
+
+    def test_parse_args_rejects_zero_app_id(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["0"])
 
 
 class TestWorkflow(unittest.TestCase):
