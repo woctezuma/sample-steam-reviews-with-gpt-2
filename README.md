@@ -46,6 +46,8 @@ Pass several app IDs to process them in one run:
 python export_review_data.py 583950 203770 620
 ```
 
+The command continues after individual app failures and exits with status `1` if any app failed. CLI and configuration errors exit with status `2`.
+
 #### CLI options
 
 ```
@@ -53,8 +55,11 @@ python export_review_data.py --help
 ```
 
 -   `--num-days N` — fetch reviews from the last N days (default: 28; use `<=0` for no time limit).
--   `--config PATH` — load defaults from a JSON config file (default: `config.json`; see [`config.example.json`](config.example.json)).
+-   `--config PATH` — load defaults from a JSON config file (default: `config.json`; see [`config.example.json`](config.example.json)). An explicit path must exist and contain a JSON object.
+-   `--delimiters` — wrap reviews with `<|startoftext|>`/`<|endoftext|>` tokens, overriding the config file.
 -   `--no-delimiters` — do not wrap reviews with `<|startoftext|>`/`<|endoftext|>` tokens.
+
+Values are resolved in this order: CLI options, config file, then built-in defaults. Transient network exceptions and exceptions carrying HTTP 408, 429, or 5xx responses are retried with exponential backoff and jitter; permanent errors are not retried.
 
 #### Configuration file
 
@@ -69,7 +74,7 @@ Create a `config.json` (or any path passed via `--config`) to override defaults:
 
 #### Deduplicating generated text
 
-The `deduplicate_texts()` helper removes near-duplicate generations (useful because small datasets can cause GPT-2 to copy real reviews):
+The `deduplicate_texts()` helper removes near-duplicate generations (useful because small datasets can cause GPT-2 to copy real reviews). Exact normalized matches skip similarity comparisons, and word/character-shingle candidate filtering avoids most expensive pairwise comparisons; texts with fewer than six words use a small-text fallback.
 
 ```python
 from export_review_data import deduplicate_texts
@@ -80,7 +85,9 @@ A data snapshot is available in [`data/`](data/).
 
 ### Fine-tune a pre-trained GPT-2 model
 
-Run the [`gpt_2_for_reviews.ipynb`][gpt_2_for_reviews] notebook on Google Colab, which relies on the [`gpt_2_simple`](https://github.com/minimaxir/gpt-2-simple) package.
+> **Legacy workflow:** The notebook uses [`gpt_2_simple`](https://github.com/minimaxir/gpt-2-simple) and has not been validated with current Google Colab. It is preserved as a historical reference for the original results; expect to adapt its dependencies and APIs before running it.
+
+The original [`gpt_2_for_reviews.ipynb`][gpt_2_for_reviews] notebook is still available on Google Colab.
 [![Open In Colab][colab-badge]][gpt_2_for_reviews]
 
 ## Results
